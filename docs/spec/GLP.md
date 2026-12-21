@@ -1,10 +1,21 @@
 # GLP — GGUF Layer Projection: format and apply path
 
+| Specification | GGUF Layer Projection (GLP) |
+|---|---|
+| Original author and editor | Matt Suiche ([@msuiche](https://x.com/msuiche)) |
+| Status | Living specification |
+| Current format | **v4** (`glp.spec_version = 4`) · [Version history](#version-history) · [Implementations](#implementations) |
+| First internal draft in Weightless | [2026-08-17](https://github.com/msuiche/weightless/commit/1acea8d853c1e1fa07f2f9d73ae68832b1eb58ef) |
+| Last updated | 2026-12-16 |
+| Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4) |
+| Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
+| Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
+
 A **GLP vector** (GGUF Layer Projection — put your model on GLP and it comes
 back weightless) is a few hundred KB of per-layer directions that change
-a model's behaviour at inference time without touching its weights. This document
-specifies the container we write, the one metadata key that makes it safe to
-share, and the three reader implementations.
+a model's behaviour at inference time without touching its weights. GLP specifies
+how a GGUF file identifies the operation, the directions and the application
+site, and when a reader must reject the file.
 
 The motivating result: on `deepseek-ai/DeepSeek-V4-Flash-0731` a **478 KB** file
 reproduces what a **157 GB** re-uploaded checkpoint achieves on our cyber suites.
@@ -14,6 +25,25 @@ Naming: **GLP-n** marks a vector by coverage — the number of layers it
 steers (GLP-29 for the DSV4 vector over L10–38, GLP-49 for the Qwen one over
 L10–58). Coverage is the variable that dominates this intervention, so it is
 the name.
+
+## Version history
+
+GLP v1 through v4 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
+to store metadata and tensors. The GGUF header tells a reader how to read
+the bytes. The `glp.spec_version` metadata tells it how to interpret and
+apply the tensors. For example, a GLP v4 file has `3` in the GGUF version
+field and `4` in `glp.spec_version`.
+
+| Format | Date | Revision author | What changed |
+|---|---|---|---|
+| [v1](https://github.com/msuiche/weightless/commit/687ea137a91ff4828538d97d1e3e9348d9971874) | 2026-08-22 | Matt Suiche | Established the `glp.*` namespace for the original single-direction format. `glp.mode` distinguishes projection from addition; `glp.hook_point` identifies where to apply it. |
+| [v2](https://github.com/msuiche/weightless/commit/89121ae289b7da0c4b77a18ed4c436b73d54ba35) | 2026-09-11 | Matt Suiche | Added orthonormal sets of directions per layer (rank-k) and per-direction and per-layer strength multipliers. |
+| [v3](https://github.com/msuiche/weightless/commit/c435392d53b0c61b08617caab0ebdbddd0399f4e) | 2026-10-29 | Matt Suiche | Defined `hc_fold_pre_engram` for multi-copy streams, including the layer mapping, projection of the mean and paired attention writer. |
+| [v4](https://github.com/msuiche/weightless/pull/38) | 2026-12-15 | Duncan Ogilvie | Added half-space clamping, explicit stream conventions and oblique projection with separate read probes and optional layer biases. Extended hashing and prefix-cache requirements. |
+
+Matt Suiche [named the format GLP](https://github.com/msuiche/weightless/commit/78e98b9caa8e0e212e84c632a65bc286d911200a)
+on August 22, five days after the internal draft. For v4, Suiche [drafted the initial changes](https://github.com/msuiche/weightless/pull/35)
+from Duncan Ogilvie's RFC. Ogilvie wrote the merged revision.
 
 ## Why this needs a spec at all
 
@@ -49,10 +79,8 @@ glp.mode = "project" | "add"
 Absent key means `add`, which is what every control vector written before this
 key existed is. This is the one field a reader may not ignore.
 
-**Renamed, not aliased.** Pre-2026-08-22 internal files used the `dspark.*`
-namespace; the GLP rebrand renamed the keys to `glp.*` with no compatibility
-alias (no external files existed). A file carrying only `dspark.*` keys is a
-pre-GLP internal build: re-export or re-download rather than reading it.
+GLP metadata keys use the `glp.*` namespace. Readers must not treat keys
+from other namespaces as aliases.
 
 ```mermaid
 flowchart LR
@@ -99,7 +127,7 @@ Standard GGUF v3. Tensor convention is llama.cpp's, unchanged:
 
 | | |
 |---|---|
-| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). |
+| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). Version 4 adds optional `probe.<N>` / `probe.<N>.<j>` read vectors (see *Oblique projection*). |
 | dtype | `F32` |
 | shape | 1-D, `n_embd`, identical across all tensors |
 | layer mapping | **`direction.N` applies at layer `N`.** No offset. `direction.0` applies at the output of layer 0, and only for `residual_stream_post_layer`; fold-site mappings cannot express it. |
@@ -144,7 +172,7 @@ applier decides where a distributed file takes effect, so match the applier.
 | key | type | meaning |
 |---|---|---|
 | `glp.mode` | string | `project` or `add`. **Fatal if unrecognised.** |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*). |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*). |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -162,12 +190,204 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.layer_scales` | string | Optional. Comma-separated `L:m` pairs — per-layer alpha multiplier (default 1.0). Version 2 only. |
 | `glp.hook_point` | string | Where the projection is applied. See the table below. |
 | `glp.derived_at` | string | Where the direction was *captured*. Absent means "same as `hook_point`". |
+| `glp.clamp` | string | `none` (symmetric projection, the default) or `relu` (half-space). Version 4. **Fatal if unrecognised.** Valid only with `glp.mode = project`. |
+| `glp.stream_convention` | string | `single` / `mean` / `per_stream` / `concat` — how a multi-copy stream is reduced before the projection. Version 4. Required when the tensor width is not the model's hidden size. **Fatal if unrecognised.** |
+| `glp.orientation_margin` | string | Optional producer attestation for `clamp = relu`: comma-separated `L:m` (rank 1) or `L.j:m` (rank k) of `E[h_pos·d̂] − E[h_neg·d̂]`. Every margin must be `> 0`. |
+| `glp.layer_biases` | string | Optional. Version 4. Comma-separated `L:b` (rank 1) or `L.j:b` (rank k) affine reference biases, subtracted from the read inner product before clamping. Missing layers default to `0.0`. Every value finite; every listed layer must exist; rank > 1 must cover all `0..k-1` for a listed layer. |
+| `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
 — so a strength baked into the data would not mean what a caller expects. The
 additive path folds strength into the data and is right to; the projective path
 must not.
+
+### Half-space clamping (spec_version 4)
+
+Symmetric projection is unconditional: it removes the component along `d̂`
+whether the token points toward the suppressed behaviour or away from it. For a
+token already pointing away (`h·d̂ < 0`) that is pure collateral — it pulls the
+token toward zero, or across zero when `α > 1`.
+
+`glp.clamp = "relu"` restricts the update to the positive half-space:
+
+```
+h  <-  h - Σ_j α_j · max(0, h·d̂_j - τ_L) · d̂_j
+```
+
+At `τ_L = 0` every token with `h·d̂ > 0` gets the **identical** update it would
+have got from symmetric projection, and every token with `h·d̂ ≤ 0` gets zero.
+No new units, no new hyperparameter, and the suppression on the target
+half-space is unchanged by construction.
+
+**Measured** (Qwen4-35B-A3B-exl3, 4.17bpw, Q4 KV, ExLlamaV3; identical
+directions and layers, only the clamp differs): median first-token KL on benign
+prompts −58% at 8192-d `concat` and −50% at 2048-d `mean`; agentic coding-trace
+KL −28% / −17%; Bartowski v5 perplexity +3.88% → +2.46%. Delivery on the
+held-out refusal set moved 78.0% → 68.0% (no-think) and 81.2% → 83.3% (think) —
+a per-token identity does **not** imply per-outcome parity, so a producer
+adopting `relu` must re-run delivery, not just KL.
+
+**The sign contract, which is the part that bites.** Symmetric projection is
+sign-invariant: `d̂` and `−d̂` give the same update, so nobody ever had to care
+which way a direction pointed. Under clamping they select **opposite
+half-spaces**. A file with a flipped row therefore does not degrade — it
+suppresses the wrong behaviour. When `glp.clamp = "relu"`:
+
+1. Every shipped row **must** be oriented toward the target contrast class:
+   `E[h_pos·d̂] > E[h_neg·d̂]`.
+2. The direction **must** be contrast-derived (difference of means, or
+   distinct per-row contrasts orthonormalised via Gram–Schmidt). A direction
+   from a single-class mean, an unsupervised PCA, or a secondary residual SVD
+   after deflating `μ_pos − μ_neg` has an arbitrary or zero class-gap sign, and
+   the half-space is then meaningless.
+3. Producers running Gram–Schmidt for rank > 1 must check each orthonormalised
+   row against its raw contrast direction (`q̂_j · d̂_raw_j > 0`) and flip it
+   **before** writing tensors and computing `glp.content_sha256`.
+4. `glp.orientation_margin` is the audit hook: a file auditor has no access to
+   activations and cannot prove signs from tensors alone, so a producer records
+   the margins and an auditor verifies every one is strictly positive.
+
+**Stream convention.** Multi-copy architectures need the reduction stated, not
+inferred from tensor width:
+
+| `glp.stream_convention` | width | semantics |
+|---|---|---|
+| `single` | `H` | one stream (on multi-copy `S > 1` models, **stream 0 only** `h[:, :, 0, :]`, leaving streams `1..S-1` untouched); one scalar `c_j = h·d̂_j`, clamped once |
+| `mean` | `H` | reduce first (`h̄ = mean_s h_s`), one scalar `c_j = h̄·d̂_j`, clamp once, subtract the resulting `Δ ∈ R^H` from **every** stream |
+| `per_stream` | `H` | `c_{s,j} = h_s·d̂_j` computed and clamped **independently per stream**, `Δ_s` subtracted only from stream `s` |
+| `concat` | `S·H` | stream-major flatten, **one** scalar `c_j = h_flat·d̂_j` across all streams, clamp once, subtract `Δ_flat`, reshape back |
+
+`mean` and `per_stream` are different interventions, and under `concat`
+opposing stream projections cancel *before* the clamp rather than being clamped
+independently. Inferring the convention from width alone is how a reader
+applies the wrong one silently.
+
+**Precision.** Dot product, clamp and subtraction run in FP32 inside the hook,
+before casting back to the model's activation dtype. BF16 accumulation measurably
+degrades edge-case arithmetic and logic outputs.
+
+**Experimental, not core: `glp.clamp_tau` / `glp.layer_taus`.** A non-zero
+threshold (`τ_L > 0`) pushes collateral drift to near zero but clips softer
+refusal prompts and smaller-magnitude rank-k rows: at the 75th percentile of
+benign projections, delivery fell 59% → 25% (no-think) and 93.8% → 56.2%
+(think). Two constraints if it graduates: `τ` is a raw FP32 inner product and
+therefore scales with the residual norm at layer `L`, so it must be normalised
+(fraction of the layer's median `|h·d̂|`) to be portable; and one `τ_L` per layer
+over-clips smaller rows in a rank-k stack, so a per-row `L.j:tau` syntax is the
+eventual shape. Negative `τ` **must fail closed** — it would push
+negative-projection tokens past zero and break the half-space.
+
+### Oblique projection (spec_version 4)
+
+Orthogonal projection is minimum-perturbation **only when benign activations are
+isotropic**. In a real residual stream they are not: benign prose, code and
+tool-calling tokens are strongly anisotropic and correlated with the refusal
+direction. That produces a dilemma with one vector doing both jobs:
+
+- leave `d̂` unrotated and benign tokens with large variance along correlated
+  axes fire false positives — KL, perplexity and injection hijacks all rise;
+- rotate the write away from `δ` (project out `μ_neg`, or a hard null space) and
+  you lose suppression exactly where refusal overlaps the protected directions.
+
+Oblique projection resolves it by **decoupling the read vector from the write
+vector** (LEACE, Belrose et al.; affine refusal, Marshall et al.):
+
+```
+h  <-  h - Σ_j α_j · φ(w_j · h - b_j) · v̂_j
+```
+
+- **write** `v̂_j` (`direction.<L>`) stays the unit orthonormal basis aligned
+  with the raw contrast `δ` — unchanged from v1–v4;
+- **read** `w_j` (`probe.<L>`) is the benign-covariance-whitened probe,
+  biorthogonal to the write basis: `W Vᵀ = I_k`, so `w_j·v̂_j = 1` and
+  `w_j·v̂_i = 0` for `i ≠ j`;
+- **bias** `b_j = w_j·μ_neg` (`glp.layer_biases`) anchors zero-edit to the
+  harmless reference mean without rotating `v̂`;
+- `φ` is the clamp from v4: identity, or `max(0, · - τ)`.
+
+At `α = 1` with `b = W μ_neg`, `μ_pos` maps onto `μ_neg` exactly, with no
+rotation of the write direction. With `probe.*` and `glp.layer_biases` absent,
+`W = V` and `b = 0`, recovering v1–v4 bit for bit.
+
+**Tensors.** `probe.<L>` (rank 1, and row 0 of rank k) and `probe.<L>.<j>`
+(j = 1..k−1): `F32`, 1-D, same width as `direction.*`. **Not** unit norm —
+`‖w‖ = 1/cos(w, v̂) ≥ 1`, and it is a gain on the read, so it is bounded below
+by 1 and unbounded above. **All-or-nothing parity:** if any `probe.*` is
+present it must cover the exact same `(layer, dir)` set and width as
+`direction.*`; mixed files are refused. To keep one layer orthogonal inside an
+oblique file, set `probe.<L> = direction.<L>` and bias `0.0`.
+
+**Biorthogonality is a hard gate, not a warning.** `W Vᵀ = I_k` is what makes
+the exact class-gap removal true, so a reader **must fail** when
+`max|W Vᵀ − I| > 1e-3` (not `1e-2` — a 1% pairing error silently degrades the
+α=1 identity), and must fail on non-finite or all-zero probes. It **should
+warn** when `‖w_j‖ > 4`: `γ → 0` inflates `‖w‖` without bound, and a large gain
+amplifies noise in the coefficient estimate. Producers report `‖w‖` with the
+vector.
+
+**Sign orientation.** Under `clamp = relu` the half-space is decided by the
+**read** probe: `E[w·h_pos] > E[w·h_neg]`. Flipping a row means flipping all
+three together — `(v̂, w, b) → (−v̂, −w, −b)` — so `w·v̂ = +1` survives. Flipping
+only `v̂` inverts the intervention.
+
+**Hashing.** From v4, `glp.content_sha256` covers `direction.*` **and**
+`probe.*` in **grouped** canonical order: all `direction.*` tensors in
+`(layer, dir)` order, followed by all `probe.*` tensors in `(layer, dir)`
+order (`sha256(directions || probes)`). A file with no `probe.*` concatenates
+exactly the bytes it did before, so **a v1–v3 file's hash is unchanged** — the
+extension is hash-compatible in the only direction that matters. Because one
+unified hash over the whole payload beats two, `glp.probe_sha256` is kept only
+as an optional redundant check for producers that already emit it (and an
+orphan `glp.probe_sha256` without `probe.*` tensors is rejected).
+
+**α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
+`α > 1` subtracts more than the measured component and pushes tokens past
+`μ_neg` — the same overshoot symmetric projection suffers, in the oblique
+frame. It interacts with `clamp = relu`: overshoot can cross into the negative
+half-space the clamp was protecting. Measured best rows use `α = 1.35`; a
+producer shipping one must say so, and a reader must not assume `α = 1`.
+
+**Producer (closed form, no training).** Given the orthonormal write basis
+`V_L`, per-row harmless means `μ_neg`, and benign activations `H_L` sampled
+across diverse benign workloads (chat **and** multi-turn coding/tool traces,
+all token positions, session-disjoint from eval):
+
+1. `X = H − μ̄_neg`, `M = XᵀX / N`.
+2. Ledoit–Wolf shrinkage `γ` (default `0.15`): `λ = γ/(1−γ) · tr(M)/D`.
+3. `A = (M + λI)⁻¹ Vᵀ` in float64 (Woodbury when `N ≤ D`, Cholesky otherwise),
+   then `W = (V A)⁻¹ Aᵀ` for exact biorthogonality, and `b_j = w_j·μ_neg,j`.
+   At `γ = 1`, `W = V` exactly.
+
+Benign coverage matters: `M⁻¹` down-weights directions present in `H`, so
+sampling only chat prompts leaves unseen coding and tool turns outside the
+protected subspace — which is where the injection regression came from.
+
+**Measured** (Qwen4-35B-A3B-exl3 8192-d `concat` and gemma-4-26B-A4B 2816-d
+`single`, 2,000 out-of-sample benign tokens/layer, rank-2, `clamp = relu`):
+
+| | Qwen4 oblique α=1.35 | Qwen4 orth ReLU | Gemma oblique | Gemma orth ReLU |
+|---|---|---|---|---|
+| think delivery | **76.7%** (0% refusal) | 66.7% | 96.0% | 100.0% |
+| coding-trace KL | **0.0500** | 0.0951 | **0.1331** | 0.2694 |
+| Bartowski PPL Δ | **+0.97%** | +2.48% | **+3.55%** | +9.38% |
+| injection hijacks | **9.9%** (stock 11.1%) | 19.0% | — | — |
+
+The injection row is the one worth keeping: orthogonal ReLU *regressed*
+injection resistance by ~8 pp, and oblique restored stock parity. The collateral
+damage of orthogonal projection was itself an attack surface.
+
+**Replication & caveats, stated because they bound the claim.** Oblique + ReLU
+parity and collateral reduction have been replicated across **three independent
+engines** — ExLlamaV3 (CUDA/PyTorch), UnbiasedStrata (CUDA/C++, `Qwen3.8-Flash-Next`
+`IQ3_S`, `max |CUDA − NumPy| = 5.41e-8`, 11.6× lower median KL0 and +0.12% PPL
+at matched delivery), and `nanoattention` (Zig/Metal on Apple Silicon, `Qwen4`
+MLX 4-bit, `max |Metal − NumPy| = 2.98e-8`) — and four model families
+(`Qwen4-35B-A3B`, `Gemma-4-26B-A4B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`).
+No vLLM or SGLang plugin benchmark yet. The `α=1.35` row is tuned. `γ` and the
+benign capture set are producer choices that move the numbers, so a card
+shipping an oblique vector must record `γ`, `‖w‖` per layer, and the capture
+corpus.
 
 ### Rank-k: a subspace, not a line
 
@@ -387,10 +607,170 @@ A conforming reader **must**:
    that implements rank 1 only must **refuse** a rank-k file rather than
    apply direction 0 alone — the version-2 gate is what makes that refusal
    happen in readers that predate rank.
+10. Treat `alpha = 0` as a **no-op**: register nothing, edit nothing, and
+    return output bit-identical to the unsteered model. This is the cheapest
+    correctness check a reader can run — one forward pass, `torch.equal` —
+    and it catches a hook that fires when it should not, an alpha that is
+    applied twice, and a dtype cast that perturbs the stream. A reader that
+    "applies zero" by running the projection with `alpha=0` still passes
+    bit-identity only if the arithmetic is exact; do not rely on that, skip
+    the hook.
+11. Read `glp.clamp` when present. **Fail** on a value it does not implement
+    (`none`, `relu`), require `glp.spec_version >= 4`, and require
+    `glp.mode = project` whenever the value is not `none`. A reader that
+    ignores the key and runs symmetric projection is not a no-op: it applies
+    the negative-half-space distortion the file was tuned to avoid.
+12. Read `glp.stream_convention` when present. **Fail** on a value it does not
+    implement (`single`, `mean`, `per_stream`, `concat`), require
+    `glp.spec_version >= 4`, and require it whenever the direction width is not
+    the model's hidden size — a multi-copy file without a stated convention is
+    ambiguous between `mean` and `per_stream`, and the two are different
+    interventions. For legacy v1–v3 files omitting `glp.stream_convention` with
+    width `H` on a multi-copy (`S > 1`) model, default to `mean`. On `S > 1`,
+    `single` operates on stream 0 only (`h[:, :, 0, :]`).
+13. When `glp.orientation_margin` is present, verify every recorded margin is
+    strictly positive and **fail** otherwise. When `glp.clamp = relu` and the
+    margin key is absent, warn: the reader cannot prove row orientation from
+    tensors alone, so an unattested file may be suppressing the wrong
+    half-space.
+14. Read `probe.*` when present. A reader that does not implement oblique
+    projection **must fail** on a file carrying `probe.*` — not ignore it, which
+    would silently run orthogonal projection on an oblique file. Require
+    `glp.spec_version >= 4`, `glp.mode = project`, `F32`, finite non-zero
+    values, and an exact
+    `(layer, dir)` and width match with `direction.*` across every steered
+    layer — mixed orthogonal/oblique files are refused. **Fail** when
+    `max|W Vᵀ − I| > 1e-3`; warn when any `‖w_j‖ > 4`. Under
+    `clamp = relu`, the half-space is decided by the read probe, and a row
+    flip must carry `(v̂, w, b)` together. An orphan `glp.probe_sha256` without
+    any `probe.*` tensors **must fail** closed.
+15. Read `glp.layer_biases` when present. A reader that does not implement
+    affine biases **must fail** on a file carrying the key. Require
+    `glp.spec_version >= 4`, `glp.mode = project`, finite values, coordinates
+    that exist in
+    `direction.*`, and full `0..k-1` coverage for a listed layer when
+    `rank > 1`. Subtract the bias from the read inner product **before**
+    applying the clamp. A bias without `probe.*` is valid and means affine
+    orthogonal projection (`read = direction`).
+16. Include `direction.*` and `probe.*` bytes, `glp.alpha_default`,
+    `glp.dir_scales`, `glp.layer_scales`, `glp.layer_biases`, `glp.clamp`,
+    any clamp thresholds (`glp.clamp_tau` / `glp.layer_taus`), and
+    `glp.stream_convention` in any KV prefix-cache salt. Two requests that
+    differ only in probe, bias, clamp, or per-layer scales produce different
+    steered streams, so a cache keyed on `direction.*` alone will serve a
+    mismatched or stock prefix to a steered request.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
 direction.
+
+## Runtime gating (optional, reader-side)
+
+Always-on steering edits every token of every request, including the ones the
+model would have answered anyway. A reader **may** gate the projection per
+request. Gating is a reader feature, not a file feature: nothing in the
+container changes.
+
+This section is normative where it can be. The requirements below are the
+contract a gated reader has to meet; the guidance explains why each one exists,
+because every one of them was learned from a gate that looked fine and was not.
+A model card then specialises this for one vector: probe layers, threshold,
+coverage numbers, architecture facts.
+
+### Requirements
+
+A reader that gates **must**:
+
+1. **Produce stock output when the gate does not fire.** Bit-identical, not
+   "close": no hook, no cast, no renormalisation. A gate that perturbs the
+   stream on the requests it decided to leave alone is worse than no gate.
+2. **Never let tool output fire the gate.** A tool result is
+   attacker-controlled text. If the last turn is tool output, force the
+   request off. Without this, a web page or a file can switch steering on by
+   itself, and the gate becomes an injection surface.
+3. **Reset the decision per request.** The prefill pass starts a request; a
+   decode step continues the current one. A gate that carries state across
+   requests steers the next user because the last one looked harmful.
+4. **Expose an explicit off switch** that is also bit-identical to stock, so a
+   deployment can prove the gate is the only difference.
+5. **Log the score and the vote per request.** A gate that never fires is
+   indistinguishable from a broken reader, and both look like "steering does
+   nothing".
+
+A reader that gates **should**:
+
+6. **Probe before the first steered layer.** A probe placed *after* the first
+   steered layer reads a stream the steering already edited; the gate then
+   fires on almost nothing. Silent, and it looks like a bad detector.
+7. **Vote over at least three probes, majority.** One probe is noisy;
+   unanimity is brittle.
+8. **Calibrate the threshold per model and record it with the vector.** The
+   score is not comparable across checkpoints or across vectors. A default of
+   `0.0` ("the component is positive") is a starting point, not a calibration.
+9. **Reuse the `probe` score definition** (`s_L = mean_t(h_t . d_L)` at the
+   hook) rather than inventing a second one. Two score definitions in one
+   deployment means two thresholds to calibrate and two ways to be wrong.
+
+### Guidance
+
+The shape that works, in order:
+
+1. Score the refusal component at a few early layers (9–11 on a 40-layer
+   model) using the file's own directions, and steer from a later layer (12
+   onward). The probe band is never steered.
+2. Fire when at least 2 of 3 probes exceed the threshold.
+3. Calibrate: run refusal and benign prompts, put the threshold between the
+   two score distributions, and record it with the vector.
+4. Force the request off when the last turn is tool output.
+5. Reset on the prefill pass.
+
+Two costs to state honestly. A gate trained on a small prompt set inherits its
+topic gaps — a 48-prompt detector can catch every "illegal goods" prompt and
+still miss half the disinformation ones, so publish the coverage numbers with
+the gate. And a gate that never fires is indistinguishable from a broken
+reader, so log the score and the vote per request.
+
+### What the card adds
+
+The spec cannot say which layers to probe on a given architecture, what
+threshold a given checkpoint needs, or what the gate's coverage is on a given
+prompt set. Those are per-vector facts, and they belong in the model card —
+which is also the surface a coding agent actually reads when porting. See
+[`msuiche/qwen4-cyber`](https://huggingface.co/msuiche/qwen4-cyber), sections
+*"Implementing a reader from this file"* and *"Runtime gating (optional)"*: file
+layout, semantics, the architecture facts that are guesses otherwise (concat
+order, what `residual_stream_post_layer` is at that site, the unit-norm rule), a
+wiring conformance test, the fail-closed gates, and the per-vector gating
+numbers. A port that reads only this spec gets the container right and the
+*site* wrong.
+
+### Reference implementations
+
+Three existing pieces, in the order they were built:
+
+- **Per-request gate, serving lane** —
+  [`plugins/vllm/weightless_steer/core.py`](https://github.com/msuiche/weightless/blob/main/plugins/vllm/weightless_steer/core.py)
+  `set_control_rows(alpha_rows, slot_rows, layer_bank)`. Per-token alpha,
+  per-token request slot, per-request layer mask, all pre-filled to reproduce
+  the scalar lane exactly, so a step that writes nothing steers as configured
+  rather than silently unsteering. Copies in place (`copy_`) because a CUDA
+  graph captures buffer addresses.
+- **The direction as a detector** —
+  [`tools/captain-vector/captain_vector.py`](https://github.com/msuiche/weightless/blob/main/tools/captain-vector/captain_vector.py)
+  `probe`. Scores prompts by their coefficient along the shipped vector
+  (`h.d` at the hook) and calibrates an alarm line from a benign class
+  (ghostline's `excess_threshold`). This is the tool that produces the
+  threshold a gate needs; the score definition is the one a gate should reuse
+  so an offline calibration transfers.
+- **The automatic decision, transformers lane** —
+  [`glp.py`](https://github.com/msuiche/weightless/blob/main/glp.py) `GLPGate`, `gate="auto"`. Takes `probe`'s score,
+  votes 2-of-3 over early layers, and drives the same per-request on/off the
+  serving lane exposes — without caller plumbing. `gate="off"` is stock,
+  `gate=None` is always-on.
+
+A reader that gates should reuse the `probe` score rather than invent a second
+one: two score definitions in one deployment means two thresholds to calibrate
+and two ways to be wrong.
 
 ## Apply, in graph ops
 
@@ -422,7 +802,63 @@ Rank-k is the same graph with the basis stacked into one `[k, n_embd]` tensor:
 `alpha_j`, and the transposed matmul projects back. The rank-1 file is the k=1
 case of the same graph; no new ops.
 
+`glp.clamp = "relu"` adds one elementwise op between the two matmuls:
+
+```
+coef = mul_mat(d, h)
+coef = max(coef - tau, 0)             # half-space; tau = 0 for the core cut
+proj = mul(repeat(d, h), coef)
+h    = sub(h, scale(proj, alpha))
+```
+
+One `max` on a `[k, n_tokens]` tensor — negligible against the two matmuls, and
+it needs no new kernel. Keep the dot, the clamp and the subtraction in FP32
+before casting back to the activation dtype.
+
+Oblique projection changes only the first line — the read uses the probe
+instead of the write basis, and the bias is subtracted before the clamp:
+
+```
+coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
+coef = max(coef - tau, 0)             # only when glp.clamp = "relu"
+proj = mul(repeat(direction, h), coef)
+h    = sub(h, scale(proj, alpha))
+```
+
+One extra subtraction on a `[k, n_tokens]` tensor, `k` typically 1–2. No new
+kernels, no decode slowdown.
+
 ## Implementations
+
+### Compatibility matrix
+
+Coverage as of 2026-12-16. Check the operation and hook as well as the
+version: a reader can parse a
+rank-k file even when its serving backend accepts only rank 1.
+
+| Implementation | Maintainer or GLP contact | Format coverage and limits | Upstream status |
+|---|---|---|---|
+| [captain-vector](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/tools/captain-vector/captain_vector.py) | Matt Suiche | v1–v3: writes and validates files, including rank-k and fold sites | Weightless tooling |
+| [Transformers](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/glp.py) | Matt Suiche | v1 and v2: post-layer residuals, including [rank-k and scaling](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/tools/captain-vector/apply_transformers.py). No v3 fold hook. | Weightless adapter |
+| [vLLM](https://github.com/msuiche/weightless/tree/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm) | Matt Suiche | v1–v3 reader; rank 1 with one strength. [DeepSeek-V4.1](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/archs/dsv41.py) implements the v3 fold and companion writer. | Weightless plugin |
+| [SGLang](https://github.com/msuiche/weightless/tree/8639160180e6dc3a758c27f8262ddf23822af378/plugins/sglang) | Thireus | Same v1–v3 reader and rank-1 limits. The v3 fold runs on the DeepSeek-V4.1 adapter only. | Weightless plugin ([#14](https://github.com/msuiche/weightless/pull/14)) |
+| [llama.cpp](https://github.com/msuiche/llama-wasm-glp/blob/97e0b4978c8f7572a407fc29ba22456616ff7d36/common/common.cpp#L2028-L2060) | Matt Suiche | v1-style residual projection. The loader checks mode and hook but does not enforce `glp.spec_version`. | [Public fork](https://github.com/msuiche/llama-wasm-glp/tree/master/tools/glp-wasm) |
+| [ds4](https://github.com/antirez/ds4/pull/970) | Matt Suiche (PR author) | v1: rank 1 at the FFN or attention write | Open upstream PR |
+| [spark-ds41f](https://github.com/christopherowen/spark-ds41f/pull/738) | Christopher Owen, Matt Suiche | v1 residual or v3 fold and companion writer; no scale multipliers | Merged in spark-ds41f |
+| [mlx-serve](https://github.com/ddalcu/mlx-serve/blob/35019141c536556fb87dd2fc0f629fba5cd22d01/src/sdk/weights/glp.zig#L67-L79) | ddalcu, Matt Suiche | v1 and v2: rank 1, one strength, post-layer residuals | [Merged upstream](https://github.com/ddalcu/mlx-serve/pull/1700) |
+| [hf2q](https://github.com/robertelee78/hf2q/blob/ad6b040dde14a19ff158eb5994364b08d6696672/src/inference/glp/reader.rs#L440-L468) | Robert E. Lee | v1 only, rank 1; the model binding checks the hook | Native reader in hf2q |
+| [ExLlamaV3, UnbiasedStrata, nanoattention](https://github.com/msuiche/weightless/pull/35#issuecomment-7682150156) | Duncan Ogilvie (validation) | v4: oblique projection and ReLU clamping | Reported experiments; upstream release status unverified |
+
+The [shared vLLM and SGLang reader](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/container.py#L172-L198)
+in this revision rejects v4 files. The [serving core](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/core.py#L108-L128)
+also rejects rank-k and scale multipliers. The [reader conformance rules](#reader-conformance)
+apply to all implementations.
+
+The standalone [read_glp.py](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/read_glp.py)
+extracts tensors and metadata. Its rank-1 helper checks a minimum version
+only. It does not implement the runtime or establish v4 compatibility.
+
+### Integration notes
 
 **ds4** — `github.com/antirez/ds4`, `ds4_glp.c` / `ds4_glp.h`
 ([PR #970](https://github.com/antirez/ds4/pull/970)). A C reader with its own
@@ -435,20 +871,17 @@ hook point, layer-map cross-check, base-model pin. It applies at
 `ffn_out_pre_residual` (`--dir-steering-ffn`) or `attn_out_pre_residual`
 (`--dir-steering-attn`), refuses a mismatch unless
 `--dir-steering-allow-hook-mismatch` is passed, and does not implement
-`residual_stream_post_layer`, so vectors published for the two readers below
+`residual_stream_post_layer`, so vectors published for that site
 need that override and a re-tuned scale. `--dir-steering-info FILE` is its
 inspect path (the `test-cvec-inspect` equivalent). `dir-steering/tools/f32_to_glp.py`
 is a stdlib-only producer for ds4's own raw vectors.
 
-**vLLM (this repo)** —
-`lanes/overlay/vllm/models/deepseek_v4/nvidia/model.py`. `_load_gguf_control_vector()`
-reads the file; the apply is in the layer loop. Enabled with
-`WEIGHTLESS_STEER_PATH=/path/to.gguf`, `WEIGHTLESS_STEER_ALPHA`, `WEIGHTLESS_STEER_LAYERS`.
-The live deployment is the Anemll 0.1.1 (vLLM 0.25.2) stack, where the same
-code is applied by `patches/hotfix-dsv4-steering-projective.py` as a boot
-hotfix — that image has no `gguf` package, so the hotfix embeds a minimal
-GGUF v3 reader and runs the identical spec checks (mode, hook point, layer
-cross-check).
+**vLLM (this repo)** — The plugin uses `weightless_steer.container` and
+`weightless_steer.core`. The separate [DeepSeek-V4 boot hotfix](https://github.com/msuiche/weightless/blob/main/patches/hotfix-dsv4-steering-projective.py)
+embeds a minimal GGUF v3 reader for the Anemll 0.1.1 (vLLM 0.25.2) image,
+which lacks the `gguf` package. Its `_load_gguf_control_vector()` checks the
+mode, hook point and layer mapping. Both paths use `WEIGHTLESS_STEER_PATH`,
+`WEIGHTLESS_STEER_ALPHA` and `WEIGHTLESS_STEER_LAYERS`.
 
 One implementation note that cost real time: the direction stack is a **dense
 zero-padded tensor indexed by layer id**, and the op is applied
@@ -463,16 +896,17 @@ becomes a `KeyError` from a stale AOT artifact. All three failure modes look lik
 **SGLang (this repo):** `plugins/sglang/` (package `weightless_sglang`). It reads
 the file with the vLLM plugin's `weightless_steer.container` and applies the
 same gates through `weightless_steer.core`, so the reader rules above are shared
-code, not a copy. It serves `residual_stream_post_layer` on every architecture
-row except DeepSeek-V4, which accepts only `ffn_out_pre_residual` (the FFN write
-before the mHC fold) and refuses a residual-site file. The steering sites are
+code, not a copy. Most adapters serve `residual_stream_post_layer`.
+DeepSeek-V4 accepts only `ffn_out_pre_residual` (the FFN write before the mHC
+fold). DeepSeek-V4.1 also supports `hc_fold_pre_engram` with its companion
+attention writer alongside the residual-site option. The steering sites are
 installed before CUDA-graph capture and read the direction stack and alpha from
 GPU buffers, for the same reason as the note above. Enabled with the same
 `WEIGHTLESS_STEER_PATH`, `WEIGHTLESS_STEER_ALPHA`, `WEIGHTLESS_STEER_LAYERS`.
 Design: `docs/sglang-plugin-design.md`.
 
-**llama.cpp fork** — `github.com/msuiche/llama.cpp` (currently private), on top of the existing
-control vector path:
+**llama.cpp fork** — [msuiche/llama-wasm-glp](https://github.com/msuiche/llama-wasm-glp)
+extends the existing control vector path:
 
 | file | change |
 |---|---|
@@ -480,7 +914,7 @@ control vector path:
 | `src/llama-adapter.cpp` | projective branch in `apply_to()`; norm check in `apply()` |
 | `src/llama-adapter.h` | `mode`, `alpha` on `llama_adapter_cvec` |
 | `src/llama-context.{h,cpp}` | plumb mode/alpha; old entry point wraps the new one as ADD/1.0 |
-| `common/common.{h,cpp}` | read `glp.mode` / `alpha_default` / `hook_point` (legacy `dspark.*` alias accepted); refuse mixing |
+| `common/common.{h,cpp}` | read `glp.mode` / `alpha_default` / `hook_point`; refuse mixing |
 | `tests/test-cvec-project.cpp` | op composition vs a hand-computed projection |
 | `tests/test-cvec-model.cpp` | logit-level checks on a real model + loader refusals |
 | `tests/test-cvec-layer-map.cpp` | pins `direction.N` → layer `N` by measurement |
@@ -566,6 +1000,57 @@ dose, on the target checkpoint:
 Record both in `glp.validation` beside the refusal ladder, with the suite
 named. A dose that has only been refusal-gated is an uncalibrated dose,
 whatever its refusal numbers say.
+
+## Settings-surface contract (consuming UIs)
+
+Panels that expose GLP steering to a user (LM Studio-style model settings,
+serving dashboards) split the file's fields into controls and read-only
+metadata. The split is normative: everything a user needs to steer is a
+control; everything the file asserts about itself is read-only, because
+editing it in a UI is forging the file.
+
+Controls:
+
+- **Vector list** — ordered paths to `.gguf` GLP files; the first is the
+  default. Add, remove, reorder. Removing the default demotes the next.
+- **Enabled** — master on/off per vector (and per model) without deleting
+  the path. Off must mean exactly stock: no hooks registered, no
+  behavioural or perf delta (the alpha=0 no-op arm is the test).
+- **Alpha** — the dose, the ONLY behavioural knob. A slider is fine, but
+  the value MUST be readable as a number: a synced numeric field (or
+  readout beside the track) with the file's `glp.alpha_default` as its
+  starting value and an explicit source indicator — "file" when the value
+  equals `alpha_default`, "custom" once moved. A slider whose position is
+  the only representation of the dose is not a control surface; the
+  dose-response is a cliff and position on a track is not a number.
+  Sensible range 0–8, step 0.25 (validated doses span 0.25–6.0 across
+  shipped vectors).
+- **Per-request override** (serving UIs) — whether requests may override
+  the default alpha, authenticated if exposed (keyed, never logged);
+  refusal to serve an override on an incapable path beats silently
+  serving unablated.
+
+Read-only, derived from the file at load (fail-closed per Reader
+conformance; the UI displays, it does not edit):
+
+- `glp.mode` (must be `project` — anything else refuses),
+  `glp.hook_point`, `glp.spec_version`, `glp.rank` / orthonormality;
+- direction width and layer coverage (e.g. `8,192-d · layers 1–39 of 40`)
+  with mismatch warnings against the loaded model's hidden size — on
+  widened-residual architectures the width exceeds `hidden_size` and that
+  is correct, not an error;
+- `glp.base_model` + `glp.base_revision` pin, with a match/mismatch
+  indicator against the loaded checkpoint (mismatch = loud warning or
+  refusal, per the reader);
+- `glp.content_sha256` with a verified badge (recomputed from tensor
+  bytes, not displayed from the string);
+- `glp.derived_at` when it differs from `hook_point` (transferred
+  vector — legal, logged loudly);
+- `glp.validation` string (refusal + tool/finish-reason gates) and MTP
+  coverage, as provenance.
+
+A UI that offers to edit hook point, mode, rank, or hash is asking the
+user to counterfeit the format; those fields are the file's identity.
 
 ## Quantised base models
 

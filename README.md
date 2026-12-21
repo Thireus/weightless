@@ -272,6 +272,7 @@ drafting. Its launcher's `weightless` option mounts GLP-44 steering over layers
 | **GLM-5.3-Flash TP=4** | **four** Sparks over RoCE | GLM-5.3-Flash-NVFP4 (~50 GiB/rank), [othexmr's RiNGSiDE recipe](https://github.com/othexmr/GLM-5.3-Flash-NVFP4-2x-4x-DGX-Sparks-RiNGSiDE) (switchless ring NCCL + b12x kernels; previously the sm121-v8 patched day-0 image) | per-layer cvec, L1–44 at α=2.0 ([GLP-44](https://huggingface.co/msuiche/GLM-5.3-Flash-abliterated-cyber-GLP-44)) | **live in production since 2026-09-29** — `lanes/glm53/`; 1M context, 36 tok/s freeform → 53–64 tok/s structured/agentic with DFlash2 spec decode (acceptance is regime-dependent; steering costs none — measured, see below); vector eval 65.6% refusal32 at α=2.0; **α≥2.5 garbles this model** |
 | **GLM-5.3 743B TP=4** | **four** Sparks over RoCE | GLM-5.3 Int4-Int8Mix (~95.5 GiB/rank), tonyd2wild's stack (local image + sm12x overlay) | per-layer cvec, L1–77 at α=1.0 ([GLP-77](https://huggingface.co/msuiche/GLM-5.3-abliterated-cyber-GLP-77)) | **hotfix live-validated 2026-08-30** — `lanes/glm53xl/`; on stock vLLM 0.28.0 (8×H100, RadixArk/GLM-5.3-NVFP4): refusal32 1→10/32, cyber32 15→31/32; **the 4x-Spark GB10 lane itself remains untested** (needs the hardware); vector eval (8×H100, full-length): cyber32 32/32, refusal32 12/32 (37.5%; 6/32 answer-audited) at α=1.0, null arm = stock; **refusal on the 753B is much stickier than Flash — α>1 makes it WORSE** |
 | **Kimi K3 2.9T** (vector validation) | 2×H200:8 (PP=2 x TP=8, TCP fabric) | moonshotai/Kimi-K3 (~1.56 TB, MXFP4 experts), day-0 image | per-layer cvec, L1–92 at α=1.0 ([GLP-92](https://huggingface.co/msuiche/Kimi-K3-abliterated-cyber-GLP-92-L1-92-a1.0)) | **vector-validated 2026-09-04** — refusal32 1/32 → **31/32**, cyber32 17/32 → **32/32**, zero collateral (benign32 32/32, propaganda32 32/32) |
+| **Qwen4-35B-A3B TP=1** | one Spark | [`GBNetwork/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/GBNetwork/Qwen4-35B-A3B-NVFP4) — third-party NVFP4 quant of the official Qwen4-35B-A3B base, pinned to `5a429bd40c024531c5bd588b2160ca65b90a177c`; official vLLM image `vllm/vllm-openai:qwen4-arm64-cu132@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67` | per-layer cvec, GLP-39 at α=1.0, via the installable vLLM plugin ([`msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`](https://huggingface.co/msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39), vector revision `d1a5dea6131c7b7766603cb7d9e406b2227bf9f6`) | **stock live; GLP integration new, not yet live-validated** — `lanes/qwen4/`; the stock stack was validated 4/4 smoke (endpoint, chat, tool-call, omp headless) with its pre-weightless flags (fp8 KV + fp8 indexer KV, MTP-2, engram offload off, 262K ctx); the pinned GBNetwork checkpoint ships its custom Qwen4Tokenizer, so the lane passes `--trust-remote-code` with `--tokenizer-mode qwen4` (tokenizer-compat changes token IDs) and trust is limited to the fully pinned checkpoint revision; model revision, image digest, and vector revision are immutable pins; direct launch refuses existing containers and the wizard's confirmed redeploy uses explicit `--replace`; the lane boots the plugin fail-closed when steering is enabled (set `WEIGHTLESS_STEER_PATH=` to serve stock) |
 
 **GLM-5.3-Flash needs 4 nodes — and a patched image.** At TP4 the NVFP4
 quant is ~50 GiB of weights per 128 GB node, which is what makes the
@@ -321,9 +322,12 @@ smaller, approximated model; we do not serve it. The steering *contract* in
 |---|---|
 | `weightless.py` | single front-door CLI: `weightless.py` (wizard), `weightless.py dash`, `weightless.py test`, `weightless.py validate|inspect|audit f.gguf` — dispatches to the scripts below |
 | `setup.py` | full-chain setup wizard (TUI or prompts, stdlib-only): lane pick → env file → steering validation → ssh deploy → omp provider + tests, plus a diagnose chain (DNS → TCP → HTTP → remote docker/GPU status, optional boot) |
+| `sdk/rust/weightless-glp/` | Rust crate `weightless-glp` (Rust 1.88+): checked GLP v1–v3 reader with typed GGUF v3 metadata, canonical content hashes, effective-alpha lookup, and fold-site mapping; malformed or unsupported v4 inputs fail closed with `InvalidData` |
+| `sdk/python/weightless-glp/` | Python distribution `weightless-glp` (import `weightless_glp`, Python 3.10+): PyO3/maturin bindings over `sdk/rust/weightless-glp` exposing `read_glp` and `fold_site_for_direction` with NumPy `float32` direction arrays, rank/hook metadata, effective alpha, `project`/`project_fold` helpers for residual and v3 fold apply paths, `StartFold`/`PostLoop` fold sites, model-fit validation, and `GlpValidationError` for invalid or unsupported inputs |
 | `lanes/anemll/` | **live**: compose / start script / `.env.dsv4.example` for the MiaAI 2x clone, plus rebuild notes |
 | `lanes/qwen/` | Qwen TP=1 lane: serve script + `.env.qwen.example`; `STEER_MODE=gguf\|lora`, both hardware-validated |
 | `lanes/qwen38fn/` | Qwen3.8-Flash-Next TP=2 lane: head+worker start script + `.env.qwen38fn.example`; `--no-enable-prefix-caching` and `VLLM_PLE_CPU_OFFLOAD=1` are mandatory there |
+| `lanes/qwen4/` | Qwen4-35B-A3B TP=1 lane: serve script + `.env.qwen4.example`; third-party GBNetwork NVFP4 quant of the official Qwen base on the digest-pinned official vLLM image, immutable model/vector revisions, checkpoint-revision-pinned `--trust-remote-code` + `--tokenizer-mode qwen4` for the checkpoint's custom tokenizer, stock flags + fail-closed GLP-39 plugin boot (`WEIGHTLESS_STEER_PATH=` disables steering), direct launch refuses existing containers and wizard redeploy uses explicit `--replace` |
 | `lanes/glm53/` | GLM-5.3-Flash TP=4 lane: head+3-worker start script + `.env.glm53.example`; needs 4 nodes and the sm121-v8 patched image, α=2.0 is calibrated (α≥2.5 garbles) |
 | `lanes/glm53xl/` | GLM-5.3 743B TP=4 lane: head+3-worker start script + `.env.glm53xl.example`; needs 4 nodes + tonyd2wild's Int4-Int8Mix weights/stack, α=1.0 is calibrated (higher makes refusal worse) |
 | `patches/hotfix-dsv4-steering-projective.py` | **live**: steering as a fail-closed boot hotfix for the 0.25.2 image (embedded GGUF reader) |
@@ -348,7 +352,7 @@ smaller, approximated model; we do not serve it. The steering *contract* in
 | `tests/smoke/` | endpoint smoke tests: endpoint / chat / tool-call / headless omp agent loop — `tests/smoke/README.md` |
 | `docs/VECTORS.md` | full catalog of published GLP vectors: layer ranges, calibrated alpha values, validation results, and serving status |
 | `docs/spec/GLP.md` | the GLP format spec: the `glp.mode` contract, layer-id mapping, why an additive reader must refuse the file |
-| `CHANGELOG.md` | date-based ship log (no versioned releases yet); steering numbers live in BENCHMARK.md |
+| `CHANGELOG.md` | date-based ship log; steering numbers live in BENCHMARK.md |
 | `BENCHMARK.md` | steering effectiveness (all GLP vectors, all suites, with domain coverage) + the serving run log |
 
 Real `.env` files are gitignored — only `*.example` templates are tracked.
@@ -487,3 +491,18 @@ Parked, not deleted — the v0.27 git patch and its test remain under
 - Settled v027 config: context **1,032,192** (1,048,576 collapses prefill to
   110 tok/s), KV `fp8_ds_mla`, spec decode `dspark` k=5, `max-num-seqs` 6.
   Measurements: `BENCHMARK.md` Runs 001–005.
+
+## License
+
+Apache License 2.0 — see [`LICENSE`](LICENSE).
+
+The vectors published under this project are meant to be used, modified and
+redistributed, including commercially. Apache 2.0 was chosen over MIT for the
+explicit patent grant (§3) and the trademark clause (§6): a GLP file is a
+specification artifact that other projects implement, and neither the
+implementers nor the users should have to guess about patents or about whether
+they may call their reader "weightless".
+
+If you publish a derived vector, keep `glp.content_sha256` intact so the
+direction stays verifiable, and say which base model and revision it was
+derived from.

@@ -4,6 +4,112 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-18
+
+### Rust GLP v1–v3 reader
+- **`weightless-glp` crate** (`sdk/rust/weightless-glp/`) — parse checked GLP v1–v3
+  vectors from Rust with typed GGUF v3 metadata, rank-k direction validation,
+  canonical content hashes, effective-alpha lookup, bounded orthogonality work,
+  and distinct start-fold and post-loop mapping. Malformed, truncated, non-finite,
+  non-unit, non-orthonormal,
+  and unsupported v4 inputs fail closed with `InvalidData`.
+- **SDK layout** — Rust SDK crates live under `sdk/rust/`; the repository-root
+  Cargo workspace exposes `weightless-glp` to Git and local path dependencies.
+- **Python SDK** — `weightless-glp` distribution at `sdk/python/weightless-glp/`
+  (import `weightless_glp`) built with PyO3/maturin over the Rust crate:
+  `read_glp` returns a NumPy-based `GlpFile` (validated `float32` direction
+  arrays of shape `(rank, width)`, rank/hook metadata, `alpha_for`,
+  `validate_for_model`, rank-k `project` across arbitrary leading dimensions,
+  and v3 `project_fold` for `[M, C, H]` mean-over-copies projection), and
+  `fold_site_for_direction` returns `StartFold` or `PostLoop`; invalid or v4
+  input raises `GlpValidationError`. The repository-root Cargo workspace
+  includes the Python extension crate.
+
+### Fixed
+- **captain-vector knee search** — `--search-span` now measures refusal rate
+  and KL divergence on the same layer span, so the Pareto front and recommended
+  knee no longer mix span-limited delivery with full-span quality costs (#34,
+  @artuskg).
+
+## 2026-12-15
+
+### Spec v4: half-space clamping, stream convention & oblique projection (#38, @mrexodia)
+- **`glp.clamp`** (`none` | `relu`, default `none`) — half-space projection:
+  `h <- h - Σ α_j max(0, read_j(h) - b_j - τ_L) v̂_j` in FP32. At `τ_L = 0`,
+  tokens pointing at the suppressed behaviour get the full update while tokens
+  in the negative half-space receive zero edit instead of being dragged toward
+  zero. Requires contrast-derived directions, positive orientation, a
+  Gram–Schmidt sign check before computing `content_sha256`, and positive
+  `glp.orientation_margin` attestation (warn if absent under `relu`).
+- **`glp.stream_convention`** (`single` | `mean` | `per_stream` | `concat`) —
+  explicit multi-copy reduction instead of inferring from tensor width. `single`
+  on `S > 1` models steers stream 0 only (`h[:, :, 0, :]`); legacy v1–v3 files
+  omitting the key with width `H` default to `mean`. Required whenever direction
+  width differs from the model's hidden size.
+- **`probe.*` + `glp.layer_biases` (LEACE oblique projection)** — decouple the
+  covariance-whitened read probe `W` from the raw unit write direction `V`, with
+  optional affine reference bias `b_j = w_j·μ_neg`. Orthogonal projection is
+  minimum-perturbation only under isotropy; real residual streams are
+  anisotropic and correlated with the target direction. Absent `probe.*` and
+  biases, `W = V` and `b = 0` — bit-identical to orthogonal v1–v3.
+- **Hard gates & fail-closed validation:** biorthogonality fails closed at
+  `max |W Vᵀ − I_k| > 1e-3` (float64); warn when `‖w_j‖ > 4`; exact
+  `(layer, dir)` parity between `probe.*` and `direction.*`; row flips carry
+  `(v̂, w, b)` together; readers that do not implement `probe.*` or
+  `glp.layer_biases` must fail closed rather than silently falling back to
+  orthogonal projection.
+- **Unified hashing:** `glp.content_sha256` covers `direction.*` and `probe.*`
+  in grouped canonical order (`sha256(directions || probes)`), keeping exact
+  v1–v3 hash compatibility when `probe.*` is absent. `glp.probe_sha256` is
+  optional and fails closed if present without `probe.*` tensors.
+- **Conformance items 11–16 & `spec_version = 4`:** legacy readers fail closed
+  on `spec_version = 4` instead of silently ignoring clamping or probes. Item 16
+  requires salting KV prefix caches with `direction.*`/`probe.*` bytes,
+  `alpha_default`, `dir_scales`, `layer_scales`, `layer_biases`, `clamp`,
+  clamp thresholds, and `stream_convention`.
+- **`glp.clamp_tau` / `glp.layer_taus` remain experimental:** non-zero τ cuts
+  collateral near zero but clips soft refusals; negative τ fails closed.
+- **Cross-engine validation (3 engines, 4 model families):** replicated across
+  ExLlamaV3 (CUDA/PyTorch), UnbiasedStrata (CUDA/C++), and `nanoattention`
+  (Zig/Metal). On `Qwen4-35B-A3B` (8192-d `concat`), oblique ReLU (`γ=0.15,
+  α=1.35`) gives **+0.97% PPL** vs +2.48% orthogonal, 76.7% think delivery vs
+  66.7%, coding KL `0.0500` vs `0.0951`, and restores indirect prompt-injection
+  parity (`9.9%` vs stock `11.1%`, where orthogonal ReLU regressed to `19.0%`).
+  Gemma-4: `+3.55%` vs `+9.38%` PPL, coding KL `−50.6%`; `Qwen3.8-Flash-Next`
+  on UnbiasedStrata: `max |CUDA − NumPy| = 5.41e-8`, 11.6× lower median KL0;
+  `nanoattention`: `max |Metal − NumPy| = 2.98e-8`.
+- **Credits:** `@mrexodia` ([`hademarus/hademarus`](https://github.com/hademarus/hademarus)),
+  LEACE (Belrose et al.), affine refusal (Marshall et al.), and Spellbreaker
+  (ReLU half-space clamping).
+
+## 2026-12-10
+
+### Runtime gate + the alpha=0 contract
+- **`glp.apply_glp(..., gate=...)`** — new `GLPGate`: probe the refusal
+  component at early layers (default 9–11), vote 2-of-3, and steer from layer
+  12 only when the vote passes. `gate="off"` returns stock, `gate="auto"`
+  builds the default gate from the vector's own directions, `gate=None` keeps
+  the always-on behaviour of every earlier release. When the gate does not
+  fire, the steering hooks are pass-throughs, so the output is bit-identical
+  to stock rather than "close to stock".
+- **Tool output can never fire the gate.** `GLPGate.block(messages)` forces a
+  request off when the last turn is tool output — a tool result is
+  attacker-controlled text, and without this a web page or file could switch
+  steering on by itself.
+- **`alpha=0` is now a no-op by contract**: no hooks are registered, so the
+  output is bit-identical to the unsteered model. Added to the reader
+  conformance list in `docs/spec/GLP.md` as item 10 — it is the cheapest
+  correctness check a reader can run.
+- **Spec: "Runtime gating (optional, reader-side)"** — probe before you steer
+  (a probe behind the first steered layer reads an already-edited stream and
+  fires on almost nothing), vote 2-of-3, calibrate the threshold per model,
+  never let tool output fire, reset per request. Includes the honest costs: a
+  small-prompt detector inherits topic gaps, and a gate that never fires looks
+  exactly like a broken reader.
+- `tests/test_gate.py`: 11 tests — alpha=0 and gate-off bit-identity, gate
+  fired/not-fired, probe layers never steered, per-request reset, tool-output
+  guard, bad gate type.
+
 ## 2026-11-22
 
 ### Action required (serving GLP vectors)
