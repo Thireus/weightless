@@ -3,8 +3,8 @@
 Applies `h ← h − α(h·d̂)d̂` to the residual stream `h` (the running hidden
 state that every decoder layer adds its output to) right after every
 steered decoder layer, with per-layer unit directions `d̂` from a GLP GGUF
-control vector (`../docs/spec/GLP.md`); alpha (`α`) is the strength of the edit.
-It is the SGLang counterpart of `../plugins/vllm/`: the same files, the same
+control vector (`../../docs/spec/GLP.md`); alpha (`α`) is the strength of the edit.
+It is the SGLang counterpart of `../vllm/`: the same files, the same
 `WEIGHTLESS_STEER_*` variables, the same loader and gates (it imports
 `weightless_steer.container` and `weightless_steer.core`); only the wiring
 into the engine differs, and SGLang itself is not modified.
@@ -16,7 +16,7 @@ that hook reads the GLP file, stores the directions and alpha as float32
 GPU buffers and installs a steering site on each steered decoder layer,
 before SGLang captures its CUDA graphs, so the edit is part of every
 captured prefill and decode graph. The weights are never modified. Design:
-`../docs/sglang-plugin-design.md`.
+`../../docs/sglang-plugin-design.md`.
 
 ## Install
 
@@ -38,11 +38,13 @@ Or install SGLang from a git clone:
 git clone https://github.com/sgl-project/sglang.git && pip install -e sglang/python
 ```
 
+SGLang's build from source compiles its optional Rust extensions with `cargo`; without a Rust toolchain, set `SGLANG_BUILD_RUST_EXTS=none` for that install.
+
 Then install the two plugin packages from this repository:
 
 ```bash
 git clone https://github.com/msuiche/weightless.git && cd weightless
-pip install ./vllm-plugin ./sglang-plugin
+pip install ./plugins/vllm ./plugins/sglang
 ```
 
 ## Serve
@@ -121,6 +123,23 @@ What the plugin does in this mode:
   recomputed from the copies for every row. The plugin's CPU tests do not
   show that an alpha-0 request served that way reads exactly as on a stock
   engine; measure it on your model before relying on it;
+- on an engine that also captures an **unsteered graph set**, a decode or
+  verify step in which no request is steered runs no edit either. Such an
+  engine captures every graph twice at start-up: once with the edit, as
+  above, and once more with its mark set
+  (`sglang.srt.glp_alpha.capturing_unsteered_graph`) and a capture batch
+  that says nobody is steered. In that second capture every site hands its
+  stream on unchanged, exactly as in the all-zero eager forward of the first
+  point, so the graph it records is SGLang's own. At each step the engine
+  then picks the graph on the host from the batch's `glp_any_steered`: the
+  second set when no request is steered, the first as soon as one is (its
+  alpha-0 neighbours then pass through the edit as before). The plugin
+  declares its support at install (`mark_unsteered_graphs_supported`), the
+  boot line says whether the engine has the feature, and the manifest marks
+  each capture `edited: true` or `false`. The engine's own switch turns the
+  second set off (`SGLANG_GLP_UNSTEERED_GRAPHS=0` on the Thireus fork of
+  SGLang). An engine without the mark, stock SGLang included, captures one
+  set and nothing here changes;
 - a capture that arrives without the vector fails the boot rather than
   record an unsteered graph. An eager forward without it fails closed too,
   unless it has no token rows or is SGLang's FlashInfer autotune warm-up,
@@ -188,7 +207,7 @@ as rows.
 Measured on Qwen3.8-27B NVFP4, one RTX 5090, CUDA graphs on, against stock:
 the fused kernel costs 1.3 % on decode and 0.3 % on prefill with GLP-49
 (1.7 % and 0.6 % with GLP-63); the torch path costs 9.7 % and 11.3 %
-(12.1 % and 14.2 %). Details: `../BENCHMARK.md`.
+(12.1 % and 14.2 %). Details: `../../BENCHMARK.md`.
 
 ## SGLang layouts
 
@@ -332,8 +351,8 @@ have measured another value; the model cards give the safe range.
 No GPU needed (CUDA-only cases skip without one):
 
 ```bash
-cd sglang-plugin && python -m unittest discover -s tests
-cd sglang-plugin && python -m pytest tests
+cd plugins/sglang && python -m unittest discover -s tests
+cd plugins/sglang && python -m pytest tests
 ```
 
 Optional, to run more: `WEIGHTLESS_TEST_GLP_DIR` (the folder of the
@@ -363,4 +382,4 @@ The structure tests pin what each row relies on in SGLang's model files, and
 upstream moves fast. A newer SGLang is not supported until the rows are
 re-pinned against it and the suite is green again; serving one anyway fails
 closed at boot rather than steering the wrong tensor. Upstream's reference
-checkout is `2f5c9ac43d76` (2026-09-25, `../docs/sglang-plugin-design.md`).
+checkout is `2f5c9ac43d76` (2026-09-25, `../../docs/sglang-plugin-design.md`).
