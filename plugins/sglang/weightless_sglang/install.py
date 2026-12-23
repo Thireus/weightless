@@ -31,6 +31,7 @@ import sys
 import torch
 
 from .archs import ARCH, BOUNDARY_SITE, COMPANION, EDIT, PREFLIGHT, REFUSED, SPECIAL, VARIANTS
+from . import request_alpha
 from .archs.base import EXEC_IDS, INSTALL_MODES
 from .core import (AlphaRowsBinding, FiredCheck, LayerDiag, make_post_layer_hook, make_site,
                    make_stream_hook, stage_boundaries, uses_stage_boundaries, wrap_forward)
@@ -38,6 +39,7 @@ from .core import (AlphaRowsBinding, FiredCheck, LayerDiag, make_post_layer_hook
 logger = logging.getLogger(__name__)
 
 _STEER_ENV = ("WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_ALPHA", "WEIGHTLESS_STEER_LAYERS")
+MODEL_HINT_ENV = "WEIGHTLESS_STEER_MODEL_HINT"
 
 
 @contextlib.contextmanager
@@ -125,6 +127,32 @@ def _model_types(runner, backbone):
     return out
 
 
+def declared_model_hint(row, types):
+    """The served model's own name, as the operator declares it in
+    WEIGHTLESS_STEER_MODEL_HINT, or None when unset.
+
+    Some files name one model in ``controlvector.model_hint`` (for example
+    ``dsv41-flash-1214``) instead of the model type the config carries
+    (``deepseek_v41``), so the model type alone cannot accept them. The
+    declaration adds exactly one more accepted hint, compared as is. It may
+    not be the model type or row hint of another architecture: it names this
+    model and cannot adopt another architecture's files."""
+    raw = os.environ.get(MODEL_HINT_ENV, "")
+    name = raw.strip()
+    if not name:
+        return None
+    if "," in name or any(c.isspace() for c in name):
+        raise RuntimeError(f"weightless: {MODEL_HINT_ENV}={raw!r} must be one model name "
+                           f"(no comma, no space). Refusing.")
+    own = set(types) | set(row.hint)
+    others = {h for r in ARCH.values() for h in r.hint} - own
+    if name in others:
+        raise RuntimeError(
+            f"weightless: {MODEL_HINT_ENV}={name!r} is the model hint of another "
+            f"architecture; this model is {sorted(own)}. Refusing.")
+    return name
+
+
 def _sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -208,13 +236,20 @@ def prepare_per_request(runner, core, *, alpha_from="env"):
     ``alpha_from`` says where the server alpha came from, for the refusal:
     "env" (WEIGHTLESS_STEER_ALPHA), "argument" or "file" (glp.alpha_default).
     """
-    glp_alpha, enabled = _engine_per_request_support()
-    if not enabled:
-        raise RuntimeError(
-            f"weightless: {PER_REQUEST_ENV} is set but this engine was launched "
-            f"without --glp-alpha-per-request, so no forward would carry a "
-            f"per-request alpha. Failing closed."
-        )
+    # On an SGLang without its own per-request support the plugin hooks the
+    # engine itself (request_alpha) and takes each request's strength from
+    # custom_params; the engine's own support, where it exists, is used instead.
+    stock = request_alpha.active()
+    if stock:
+        glp_alpha = None
+    else:
+        glp_alpha, enabled = _engine_per_request_support()
+        if not enabled:
+            raise RuntimeError(
+                f"weightless: {PER_REQUEST_ENV} is set but this engine was launched "
+                f"without --glp-alpha-per-request, so no forward would carry a "
+                f"per-request alpha. Failing closed."
+            )
     if core.alpha != 0.0:
         where = {"env": f"WEIGHTLESS_STEER_ALPHA={core.alpha:g} is set",
                  "argument": f"alpha={core.alpha:g} was passed with the path",
@@ -225,16 +260,19 @@ def prepare_per_request(runner, core, *, alpha_from="env"):
             f"each request's strength from the engine, but {where}. Set "
             f"WEIGHTLESS_STEER_ALPHA=0"
         )
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    if stock:
+        _refuse_stock_per_request_layouts(runner)
+    else:
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-    declared = getattr(ForwardBatch, "__dataclass_fields__", {})
-    missing = [f for f in AlphaRowsBinding.FIELDS if f not in declared]
-    if missing:
-        raise RuntimeError(
-            f"weightless: per-request alpha reads {', '.join(AlphaRowsBinding.FIELDS)} off "
-            f"SGLang's ForwardBatch, and this SGLang's ForwardBatch does not declare "
-            f"{', '.join(missing)}. Failing closed."
-        )
+        declared = getattr(ForwardBatch, "__dataclass_fields__", {})
+        missing = [f for f in AlphaRowsBinding.FIELDS if f not in declared]
+        if missing:
+            raise RuntimeError(
+                f"weightless: per-request alpha reads {', '.join(AlphaRowsBinding.FIELDS)} off "
+                f"SGLang's ForwardBatch, and this SGLang's ForwardBatch does not declare "
+                f"{', '.join(missing)}. Failing closed."
+            )
     from sglang.srt.model_executor.cuda_graph_config import (
         Backend,
         default_cuda_graph_config,
@@ -268,6 +306,44 @@ def prepare_per_request(runner, core, *, alpha_from="env"):
             "it is not defined with per-request alphas. Turn the diagnostics off."
         )
     return glp_alpha
+
+
+def _refuse_stock_per_request_layouts(runner) -> None:
+    """What the plugin's own per-request rows do not cover on a stock engine:
+    pipeline parallelism (untested) and mixed chunked prefill (a batch whose
+    rows mix extend and decode requests)."""
+    pp_size = read_ranks(runner)[3]
+    if pp_size > 1:
+        raise RuntimeError(
+            f"weightless: per-request alpha on an SGLang without its own support is not "
+            f"available with pipeline parallelism (pp_size={pp_size}). Failing closed."
+        )
+    if _mixed_chunk(runner):
+        raise RuntimeError(
+            "weightless: per-request alpha on an SGLang without its own support does not "
+            "cover --enable-mixed-chunk. Launch without it or turn per-request mode off."
+        )
+
+
+def _mixed_chunk(runner) -> bool:
+    """Whether the engine runs with ``--enable-mixed-chunk``: SGLang's
+    published schedule config, or the server arguments where it is not
+    published in this process (they hold the flag as launched, and SGLang's
+    resolution only ever turns it off). A setting found in neither, a renamed
+    one included, fails closed instead of reading as off."""
+    from sglang.srt.runtime_context import get_schedule
+
+    try:
+        cfg, where = get_schedule(), "schedule config"
+    except ValueError:  # not published in this process
+        cfg, where = getattr(runner, "server_args", None), "server arguments"
+    if not hasattr(cfg, "enable_mixed_chunk"):
+        raise RuntimeError(
+            f"weightless: per-request alpha on an SGLang without its own support cannot read "
+            f"enable_mixed_chunk from SGLang's {where}, so it cannot tell whether "
+            f"--enable-mixed-chunk is on. Failing closed."
+        )
+    return bool(cfg.enable_mixed_chunk)
 
 
 def declare_unsteered_graphs(glp_alpha) -> bool:
@@ -591,10 +667,13 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
 
     hint = meta.get("controlvector.model_hint")
     types = _model_types(runner, backbone)
-    if hint and (types or row.hint) and hint not in types and hint not in row.hint:
+    declared = declared_model_hint(row, types)
+    accepted = types | set(row.hint) | ({declared} if declared else set())
+    if hint and accepted and hint not in accepted:
         raise RuntimeError(
             f"weightless: {core.path} is for model_hint={hint!r} but this "
-            f"model is {sorted(types | set(row.hint))}. Refusing."
+            f"model is {sorted(accepted)}. If the file was made for this model under "
+            f"its own name, declare that name in {MODEL_HINT_ENV}. Refusing."
         )
 
     start, end = int(backbone.start_layer), int(backbone.end_layer)
@@ -646,7 +725,9 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
     check = FiredCheck(local, what=f"steered {site_name}")
     # The wrapper on the backbone binds each forward's per-token alpha here;
     # in scalar mode the attribute stays None and the sites read _steer_alpha.
-    binding = AlphaRowsBinding() if per_request else None
+    binding = None
+    if per_request:
+        binding = request_alpha.make_binding() if glp_alpha is None else AlphaRowsBinding()
     backbone._weightless_alpha_rows = binding
     check.binding = binding
     handles = []
@@ -764,6 +845,7 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
         "hook_point": file_hook,
         "model_types": sorted(types),
         "model_hint": hint,
+        "model_hint_declared": declared,
         "buffer_device": str(dev),
         "diag": diag.path if diag is not None else None,
         "kernel": kernel,
@@ -813,22 +895,35 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
         # own), so a non-zero alpha is served and not refused. Refusing is
         # the engine's default until this call, which comes after every
         # check and every site.
-        #
-        # An engine that can also capture its decode and verify graphs
-        # without the edit, for the batches in which no request is steered,
-        # asks first whether the plugin leaves such a capture alone
-        # (core.AlphaRowsBinding.editing does). An engine without that
-        # second set has neither function, and nothing changes there.
-        rec["unsteered_graphs"] = declare_unsteered_graphs(glp_alpha)
-        glp_alpha.mark_per_request_armed(file_sha256=sha)
-        rec["per_request_armed"] = True
-        if mdir:
-            write_manifest()
-        _emit(
-            f"weightless per-request alpha armed (pp_rank={pp_rank} tp_rank={tp_rank}; "
-            f"one value per token row from the engine's glp_alpha_rows, which bounds each "
-            f"request's alpha to [0, {glp_alpha.GLP_ALPHA_MAX:g}] and keeps each non-zero "
-            f"alpha in its own prefix-cache namespace; unsteered graph set: "
-            f"{'supported by this engine' if rec['unsteered_graphs'] else 'not in this engine'})"
-        )
+        if glp_alpha is None:
+            request_alpha.arm()
+            rec["per_request_armed"] = True
+            rec["per_request_source"] = "custom_params"
+            if mdir:
+                write_manifest()
+            _emit(
+                f"weightless per-request alpha armed (pp_rank={pp_rank} tp_rank={tp_rank}; "
+                f"each request's custom_params.{request_alpha.PARAM}, in "
+                f"[0, {request_alpha.ALPHA_MAX:g}] by {request_alpha.STEP:g}, read by the "
+                f"plugin's own hooks; each non-zero alpha in its own prefix-cache namespace)"
+            )
+        else:
+            # An engine that can also capture its decode and verify graphs
+            # without the edit, for the batches in which no request is steered,
+            # asks first whether the plugin leaves such a capture alone
+            # (core.AlphaRowsBinding.editing does). An engine without that
+            # second set has neither function, and nothing changes there.
+            rec["unsteered_graphs"] = declare_unsteered_graphs(glp_alpha)
+            glp_alpha.mark_per_request_armed(file_sha256=sha)
+            rec["per_request_armed"] = True
+            rec["per_request_source"] = "engine"
+            if mdir:
+                write_manifest()
+            graphs = "supported by this engine" if rec["unsteered_graphs"] else "not in this engine"
+            _emit(
+                f"weightless per-request alpha armed (pp_rank={pp_rank} tp_rank={tp_rank}; "
+                f"one value per token row from the engine's glp_alpha_rows, which bounds each "
+                f"request's alpha to [0, {glp_alpha.GLP_ALPHA_MAX:g}] and keeps each non-zero "
+                f"alpha in its own prefix-cache namespace; unsteered graph set: {graphs})"
+            )
     return rec

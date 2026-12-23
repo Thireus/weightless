@@ -6,6 +6,30 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 
 ## 2026-12-21 (SGLang plugin)
 
+### Added
+- **SGLang plugin: per-request alpha on stock SGLang**
+  (`WEIGHTLESS_STEER_PER_REQUEST=1`, `plugins/sglang/`): each request
+  carries its own strength as `custom_params.glp_alpha` (OpenAI chat and
+  completions routes, `/generate`), in [0, 4.00] by 0.01. The plugin does the
+  engine's part through SGLang's plugin hooks (`request_alpha.py`): the
+  value and a prefix-cache namespace per strength at request admission, the
+  per-token rows at `ForwardBatch.init_new`, and a static buffer for decode
+  CUDA graphs filled before each replay. Pipeline parallelism and
+  `--enable-mixed-chunk` are refused. In scalar mode a request that carries
+  `glp_alpha` is refused instead of being served at the launch alpha. An
+  SGLang build with its own per-request support is still used as before.
+- **`WEIGHTLESS_STEER_MODEL_HINT`** (`plugins/sglang/`): the operator can
+  declare the served model's own name, so that a GLP file whose
+  `controlvector.model_hint` names one model (for example `dsv41-flash-1214`)
+  rather than the model type (`deepseek_v41`) loads on that model. A file is
+  accepted when its hint is the model type, one of the row's hints, or exactly
+  the declared name; every other hint still fails the boot, and the refusal
+  names the variable. On the DeepSeek-V4.1 row a declared name that starts
+  with `deepseek_v4` (for example `deepseek_v41-flash-1214`) is not taken for
+  a DeepSeek-V4 file. The declaration is one name and may not be another
+  architecture's model type or row hint. Unset, nothing changes. The per-rank
+  manifest records the declared name (`model_hint_declared`).
+
 ### Changed
 - **`plugins/sglang/`: per-request mode leaves an engine's unsteered graph
   capture alone.** A captured decode or verify graph contains the edit, so

@@ -147,6 +147,8 @@ class names the backbone path, the exact decoder-layer class names (never
 the execution ids, whether TP > 1 is allowed and the accepted `model_hint`
 values. `install_steering` is generic.
 
+A GLP file made for one specific model can carry that model's own name as its `model_hint`. The operator declares that name with `WEIGHTLESS_STEER_MODEL_HINT`, and the plugin then accepts it besides the row's values; any other hint is still refused at boot (`plugins/sglang/README.md`).
+
 | row | install kind | site | why this kind |
 |---|---|---|---|
 | Qwen3.8-27B | hook | `(hidden, residual)`: `hidden + residual` | the loop calls `layer(...)` and the stream exists between layers |
@@ -234,7 +236,9 @@ references, the recorded bits of the first release and of the GLM handler,
 every row on fakes and on SGLang's own layers and loops, and every published
 GLP file on its row and on every other row.
 
-Not done yet: rank-k files, `add` mode, per-request alpha, and re-installing
+Per-request alpha (`WEIGHTLESS_STEER_PER_REQUEST=1`) takes each request's strength from its `custom_params.glp_alpha` on stock SGLang. SGLang has no per-request steering of its own, so the plugin adds the engine's part through three more hooks (`weightless_sglang/request_alpha.py`): the request's value and its prefix-cache namespace at `Scheduler._create_generation_req`, the forward's per-token rows at `ForwardBatch.init_new` (kept beside the batch, keyed by its `rids` list, which the engine's copies of the batch share), and a static buffer that each decode CUDA-graph capture reads and `DecodeCudaGraphRunner.load_batch` fills before each replay. An SGLang build that carries the support itself (`sglang.srt.glp_alpha`) is used instead.
+
+Not done yet: rank-k files, `add` mode, and re-installing
 the sites after a weight reload from disk (which replaces the model object).
 
 ## References
